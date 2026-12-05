@@ -2,8 +2,8 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import { Image } from "expo-image";
 import * as ImagePicker from "expo-image-picker";
-import { useRouter } from "expo-router";
-import { useEffect, useRef, useState } from "react";
+import { useFocusEffect, useRouter } from "expo-router";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -33,7 +33,10 @@ import { useLanguagePair } from "@/hooks/use-language-pair";
 import { useTextToSpeech } from "@/hooks/use-text-to-speech";
 import { ApiError } from "@/services/api-errors";
 import { submitImageOcr } from "@/services/ocr-api";
-import { translateTextWithTiming } from "@/services/translation-api";
+import {
+  streamTextTranslation,
+  translateTextWithTiming,
+} from "@/services/translation-api";
 import { radius, spacing, useAppTheme } from "@/theme";
 import type { TranslateTextData } from "@/types/api";
 import {
@@ -95,12 +98,19 @@ export default function ImageScreen() {
   const [translationError, setTranslationError] = useState<string | null>(null);
   const [translationResult, setTranslationResult] =
     useState<TranslateTextData | null>(null);
+  const [partialTranslationText, setPartialTranslationText] = useState("");
+  const [translateProgress, setTranslateProgress] = useState<{
+    completedChunks: number;
+    totalChunks: number;
+  } | null>(null);
   const [lastTranslatedSourceText, setLastTranslatedSourceText] = useState("");
   const [copiedTransNotice, setCopiedTransNotice] = useState(false);
 
   const mountedRef = useRef(true);
   const hasUserPickedRef = useRef(false);
   const pickingRef = useRef(false);
+  const inFlightOcrRef = useRef(false);
+  const inFlightTranslateKeyRef = useRef<string | null>(null);
   const ocrAbortRef = useRef<AbortController | null>(null);
   const translateAbortRef = useRef<AbortController | null>(null);
   const ocrSeqRef = useRef(0);
@@ -121,6 +131,8 @@ export default function ImageScreen() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      inFlightOcrRef.current = false;
+      inFlightTranslateKeyRef.current = null;
       ocrAbortRef.current?.abort();
       translateAbortRef.current?.abort();
       if (ocrCopyTimerRef.current) clearTimeout(ocrCopyTimerRef.current);
@@ -129,10 +141,40 @@ export default function ImageScreen() {
     };
   }, []);
 
+  useFocusEffect(
+    useCallback(() => {
+      return () => {
+        if (ocrAbortRef.current) {
+          ocrSeqRef.current += 1;
+          ocrAbortRef.current.abort();
+          ocrAbortRef.current = null;
+          inFlightOcrRef.current = false;
+          if (mountedRef.current) {
+            setOcrPhase("cancelled");
+            setUploadPercent(null);
+            setOcrError("Đã hủy nhận diện văn bản do chuyển màn hình.");
+          }
+        }
+        if (translateAbortRef.current) {
+          translateSeqRef.current += 1;
+          translateAbortRef.current.abort();
+          translateAbortRef.current = null;
+          inFlightTranslateKeyRef.current = null;
+          if (mountedRef.current) {
+            setTranslatePhase("cancelled");
+            setTranslationError("Đã hủy dịch văn bản OCR do chuyển màn hình.");
+          }
+        }
+      };
+    }, []),
+  );
+
   async function applyPickedAsset(asset: ImagePicker.ImagePickerAsset) {
     hasUserPickedRef.current = true;
     ocrSeqRef.current += 1;
     translateSeqRef.current += 1;
+    inFlightOcrRef.current = false;
+    inFlightTranslateKeyRef.current = null;
     ocrAbortRef.current?.abort();
     ocrAbortRef.current = null;
     translateAbortRef.current?.abort();
@@ -144,6 +186,8 @@ export default function ImageScreen() {
     setOcrError(null);
     setTranslationError(null);
     setTranslationResult(null);
+    setPartialTranslationText("");
+    setTranslateProgress(null);
     setLastTranslatedSourceText("");
     setOcrText("");
     setCopiedOcrNotice(false);
@@ -223,31 +267,84 @@ export default function ImageScreen() {
       return;
     }
 
+    if (!/[\p{L}\p{N}]/u.test(trimmed)) {
+      setTranslatePhase("failed");
+      setTranslationError(
+        "Nội dung nhận diện chỉ chứa ký tự đặc biệt hoặc không thể dịch.",
+      );
+      return;
+    }
+
+    const requestKey = `${srcLang}::${tgtLang}::${trimmed}`;
+    if (inFlightTranslateKeyRef.current === requestKey) {
+      return;
+    }
+
     const seq = ++translateSeqRef.current;
     translateAbortRef.current?.abort();
     const controller = new AbortController();
     translateAbortRef.current = controller;
+    inFlightTranslateKeyRef.current = requestKey;
 
     void stopTtsRef.current();
     setTranslatePhase("translating");
     setTranslationError(null);
+    setTranslationResult(null);
+    setPartialTranslationText("");
+    setTranslateProgress(null);
     setCopiedTransNotice(false);
 
     try {
-      const timed = await translateTextWithTiming(
-        {
-          text: trimmed,
-          sourceLanguage: srcLang,
-          targetLanguage: tgtLang,
-        },
-        { signal: controller.signal },
-      );
+      let data: TranslateTextData;
+      if (trimmed.length > 550) {
+        data = await streamTextTranslation(
+          {
+            text: trimmed,
+            sourceLanguage: srcLang,
+            targetLanguage: tgtLang,
+          },
+          {
+            onEvent: (ev) => {
+              if (!mountedRef.current || seq !== translateSeqRef.current) return;
+              if (ev.type === "meta") {
+                setTranslateProgress({
+                  completedChunks: 0,
+                  totalChunks: ev.totalChunks,
+                });
+                return;
+              }
+              if (ev.type === "chunk") {
+                setPartialTranslationText(
+                  (prev) => `${prev}${ev.translatedSegment}${ev.separatorAfter}`,
+                );
+                setTranslateProgress({
+                  completedChunks: ev.chunkIndex + 1,
+                  totalChunks: ev.totalChunks,
+                });
+              }
+            },
+          },
+          { signal: controller.signal },
+        );
+      } else {
+        const timed = await translateTextWithTiming(
+          {
+            text: trimmed,
+            sourceLanguage: srcLang,
+            targetLanguage: tgtLang,
+          },
+          { signal: controller.signal },
+        );
+        data = timed.response.data;
+      }
 
       if (!mountedRef.current || seq !== translateSeqRef.current) {
         return;
       }
 
-      setTranslationResult(timed.response.data);
+      setTranslationResult(data);
+      setPartialTranslationText("");
+      setTranslateProgress(null);
       setLastTranslatedSourceText(trimmed);
       setTranslatePhase("success");
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(
@@ -272,6 +369,9 @@ export default function ImageScreen() {
       setTranslatePhase("failed");
       setTranslationError("Không thể dịch văn bản lúc này. Vui lòng thử lại.");
     } finally {
+      if (inFlightTranslateKeyRef.current === requestKey) {
+        inFlightTranslateKeyRef.current = null;
+      }
       if (translateAbortRef.current === controller) {
         translateAbortRef.current = null;
       }
@@ -374,6 +474,8 @@ export default function ImageScreen() {
     Haptics.selectionAsync().catch(() => {});
     ocrSeqRef.current += 1;
     translateSeqRef.current += 1;
+    inFlightOcrRef.current = false;
+    inFlightTranslateKeyRef.current = null;
     ocrAbortRef.current?.abort();
     ocrAbortRef.current = null;
     translateAbortRef.current?.abort();
@@ -388,19 +490,30 @@ export default function ImageScreen() {
     setOcrError(null);
     setOcrText("");
     setTranslationResult(null);
+    setPartialTranslationText("");
+    setTranslateProgress(null);
     setLastTranslatedSourceText("");
     setTranslationError(null);
     setTranslatePhase("idle");
   }
 
   async function handleRunOcr() {
-    if (!selectedImage || ocrPhase === "preparing" || ocrPhase === "uploading" || ocrPhase === "recognizing") {
+    if (
+      !selectedImage ||
+      inFlightOcrRef.current ||
+      ocrPhase === "preparing" ||
+      ocrPhase === "uploading" ||
+      ocrPhase === "recognizing"
+    ) {
       return;
     }
 
+    inFlightOcrRef.current = true;
     const seq = ++ocrSeqRef.current;
     ocrAbortRef.current?.abort();
     translateAbortRef.current?.abort();
+    translateAbortRef.current = null;
+    inFlightTranslateKeyRef.current = null;
     void stopTtsRef.current();
 
     const controller = new AbortController();
@@ -410,6 +523,13 @@ export default function ImageScreen() {
     setUploadPercent(0);
     setOcrError(null);
     setTranslationError(null);
+    setTranslationResult(null);
+    setPartialTranslationText("");
+    setTranslateProgress(null);
+    setLastTranslatedSourceText("");
+    setTranslatePhase("idle");
+    setCopiedOcrNotice(false);
+    setCopiedTransNotice(false);
 
     try {
       const response = await submitImageOcr(selectedImage.file, {
@@ -430,9 +550,9 @@ export default function ImageScreen() {
       }
 
       const extracted = response.data.extractedText.trim();
-      if (!extracted) {
+      if (!extracted || !/[\p{L}\p{N}]/u.test(extracted)) {
         setOcrPhase("failed");
-        setOcrError("Không tìm thấy văn bản nào trong hình ảnh này.");
+        setOcrError("Không tìm thấy văn bản trong ảnh. Vui lòng chọn ảnh khác có chứa nội dung.");
         return;
       }
 
@@ -464,12 +584,14 @@ export default function ImageScreen() {
     } finally {
       if (ocrAbortRef.current === controller) {
         ocrAbortRef.current = null;
+        inFlightOcrRef.current = false;
       }
     }
   }
 
   function handleCancelOcr() {
     ocrSeqRef.current += 1;
+    inFlightOcrRef.current = false;
     ocrAbortRef.current?.abort();
     ocrAbortRef.current = null;
     setOcrPhase("cancelled");
@@ -479,6 +601,7 @@ export default function ImageScreen() {
 
   function handleCancelTranslation() {
     translateSeqRef.current += 1;
+    inFlightTranslateKeyRef.current = null;
     translateAbortRef.current?.abort();
     translateAbortRef.current = null;
     setTranslatePhase("cancelled");
@@ -1084,12 +1207,86 @@ export default function ImageScreen() {
 
         {isTranslating ? (
           <Card shadow="none" padding="md">
-            <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.xs }}>
-              <ActivityIndicator size="small" color={accentColor} />
-              <ThemedText variant="subhead" tone="accent" style={{ fontWeight: "600" }}>
-                Đang dịch bằng AI Zingua...
-              </ThemedText>
+            <View style={{ gap: spacing.xs }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: spacing.xs,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.xs, flex: 1 }}>
+                  <ActivityIndicator size="small" color={accentColor} />
+                  <ThemedText variant="subhead" tone="accent" style={{ fontWeight: "600", flex: 1 }}>
+                    {translateProgress && translateProgress.totalChunks > 1
+                      ? `Đang dịch phân đoạn ${Math.min(translateProgress.completedChunks + 1, translateProgress.totalChunks)}/${translateProgress.totalChunks}...`
+                      : sourceLanguage === "auto"
+                        ? "Đang nhận diện ngôn ngữ & dịch bằng AI..."
+                        : "Đang dịch bằng AI Zingua..."}
+                  </ThemedText>
+                </View>
+                <Button
+                  title="Hủy"
+                  variant="outline"
+                  size="sm"
+                  onPress={handleCancelTranslation}
+                />
+              </View>
+
+              {translateProgress && translateProgress.totalChunks > 1 ? (
+                <View
+                  style={{
+                    height: 4,
+                    borderRadius: radius.full,
+                    backgroundColor: colors.surfaceMuted,
+                    overflow: "hidden",
+                  }}
+                >
+                  <View
+                    style={{
+                      height: "100%",
+                      width: `${Math.min(
+                        100,
+                        Math.round(
+                          (translateProgress.completedChunks /
+                            translateProgress.totalChunks) *
+                            100,
+                        ),
+                      )}%`,
+                      backgroundColor: colors.primary,
+                    }}
+                  />
+                </View>
+              ) : null}
             </View>
+          </Card>
+        ) : null}
+
+        {!translationResult && partialTranslationText.trim() ? (
+          <Card shadow="card" padding="md" style={{ borderColor: colors.primarySoft }}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: spacing.xs,
+              }}
+            >
+              <ThemedText variant="label" tone="accent" style={{ flex: 1 }}>
+                {isTranslating
+                  ? `BẢN DỊCH ĐANG CẬP NHẬT · ${getLanguageName(targetLanguage)}`
+                  : `PHẦN ĐÃ DỊCH TRƯỚC KHI DỪNG · ${getLanguageName(targetLanguage)}`}
+              </ThemedText>
+              {translateProgress ? (
+                <ThemedText variant="caption" tone="muted">
+                  {translateProgress.completedChunks}/{translateProgress.totalChunks} phần
+                </ThemedText>
+              ) : null}
+            </View>
+            <ThemedText selectable variant="body">
+              {partialTranslationText.trim()}
+            </ThemedText>
           </Card>
         ) : null}
 

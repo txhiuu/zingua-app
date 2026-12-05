@@ -22,6 +22,11 @@ export type PrepareImageResult =
   | ({ ok: true } & PreparedOcrImage)
   | { ok: false; error: string };
 
+const TALL_SCREENSHOT_ASPECT = 2.2;
+const TALL_MAX_WIDTH = 1650;
+const TALL_MAX_HEIGHT = 7200;
+const ULTRA_HIGH_DIMENSION = 3800;
+
 function buildJpegFilename(originalName: string): string {
   const ext = getFileExtension(originalName);
   const stem = (ext ? originalName.slice(0, -ext.length) : originalName) || "ocr-photo";
@@ -30,12 +35,13 @@ function buildJpegFilename(originalName: string): string {
 
 async function renderNormalizedJpeg(
   uri: string,
-  maxDimension: number,
+  maxWidth: number,
+  maxHeight: number,
   compress: number,
 ): Promise<{ uri: string; width: number; height: number; size: number | null }> {
   const context = ImageManipulator.manipulate(uri, {
-    maxWidth: maxDimension,
-    maxHeight: maxDimension,
+    maxWidth,
+    maxHeight,
   });
   const rendered = await context.renderAsync();
   const saved = await rendered.saveAsync({
@@ -54,7 +60,7 @@ async function renderNormalizedJpeg(
 
 /**
  * Validates selected image and safely converts HEIC/oversize assets into OCR-ready JPEG <= 5 MB.
- * Keeps valid JPG/PNG/WEBP files <= 5 MB untouched to preserve original sharpness for OCR.
+ * Preserves readable width on tall vertical screenshots (aspect > 2.2) instead of crushing height into 2200px.
  */
 export async function prepareImageForOcr(input: {
   uri: string;
@@ -76,8 +82,27 @@ export async function prepareImageForOcr(input: {
     return { ok: false, error: assessment.error };
   }
 
+  const inWidth = typeof input.width === "number" && input.width > 0 ? input.width : null;
+  const inHeight = typeof input.height === "number" && input.height > 0 ? input.height : null;
+  const isTallImage =
+    inWidth !== null &&
+    inHeight !== null &&
+    inHeight / inWidth > TALL_SCREENSHOT_ASPECT;
+
+  const exceedsSafeDimension =
+    !isTallImage &&
+    ((inWidth !== null && inWidth > ULTRA_HIGH_DIMENSION) ||
+      (inHeight !== null && inHeight > ULTRA_HIGH_DIMENSION));
+
+  const exceedsTallSafeDimension =
+    isTallImage &&
+    ((inWidth !== null && inWidth > 2200) || (inHeight !== null && inHeight > 8500));
+
   const shouldForceNormalize =
-    assessment.needsPreparation || assessment.fileSize === null;
+    assessment.needsPreparation ||
+    assessment.fileSize === null ||
+    exceedsSafeDimension ||
+    exceedsTallSafeDimension;
 
   if (!shouldForceNormalize) {
     return {
@@ -87,22 +112,23 @@ export async function prepareImageForOcr(input: {
         name: assessment.name,
         type: assessment.mimeType,
       },
-      width: typeof input.width === "number" ? input.width : null,
-      height: typeof input.height === "number" ? input.height : null,
+      width: inWidth,
+      height: inHeight,
       size: assessment.fileSize,
       wasOptimized: false,
     };
   }
 
   try {
-    let pass = await renderNormalizedJpeg(
-      input.uri,
-      OCR_RECOMMENDED_MAX_DIMENSION,
-      0.88,
-    );
+    const firstMaxW = isTallImage ? TALL_MAX_WIDTH : OCR_RECOMMENDED_MAX_DIMENSION;
+    const firstMaxH = isTallImage ? TALL_MAX_HEIGHT : OCR_RECOMMENDED_MAX_DIMENSION;
+
+    let pass = await renderNormalizedJpeg(input.uri, firstMaxW, firstMaxH, 0.88);
 
     if (pass.size !== null && pass.size > OCR_MAX_FILE_BYTES) {
-      pass = await renderNormalizedJpeg(input.uri, 1600, 0.76);
+      const retryMaxW = isTallImage ? 1350 : 1600;
+      const retryMaxH = isTallImage ? 6000 : 1600;
+      pass = await renderNormalizedJpeg(input.uri, retryMaxW, retryMaxH, 0.76);
     }
 
     if (pass.size !== null && pass.size > OCR_MAX_FILE_BYTES) {

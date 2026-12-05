@@ -1,8 +1,8 @@
 import * as Clipboard from "expo-clipboard";
 import * as DocumentPicker from "expo-document-picker";
 import * as Haptics from "expo-haptics";
-import { useRouter } from "expo-router";
-import { useEffect, useRef, useState } from "react";
+import { useFocusEffect, useRouter } from "expo-router";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, View } from "react-native";
 
 import { CompactLanguageBar } from "@/components/compact-language-bar";
@@ -26,11 +26,15 @@ import { ApiError } from "@/services/api-errors";
 import {
   downloadTranslatedDocument,
   shareDownloadedDocument,
-  translateDocument,
+  streamDocumentTranslation,
   type DownloadedDocumentResult,
 } from "@/services/document-api";
 import { radius, spacing, useAppTheme } from "@/theme";
-import type { TranslateDocumentData, UploadFileDescriptor } from "@/types/api";
+import type {
+  DocumentBlock,
+  TranslateDocumentData,
+  UploadFileDescriptor,
+} from "@/types/api";
 import { resolveLocalFileSize } from "@/utils/local-file";
 import {
   DOCUMENT_PICKER_MIME_TYPES,
@@ -81,6 +85,16 @@ export default function DocumentScreen() {
 
   const [phase, setPhase] = useState<DocumentPhase>("idle");
   const [uploadPercent, setUploadPercent] = useState<number | null>(null);
+  const [stageMessage, setStageMessage] = useState<string | null>(null);
+  const [streamProgress, setStreamProgress] = useState<{
+    completedChunks: number;
+    totalChunks: number;
+    completedBlocks: number;
+    totalBlocks: number;
+    pageCount: number | null;
+    detectedLanguage: TargetLanguageCode | null;
+  } | null>(null);
+  const [partialBlocks, setPartialBlocks] = useState<DocumentBlock[]>([]);
   const [translateError, setTranslateError] = useState<string | null>(null);
   const [result, setResult] = useState<TranslateDocumentData | null>(null);
   const [showFullText, setShowFullText] = useState(false);
@@ -94,6 +108,7 @@ export default function DocumentScreen() {
 
   const mountedRef = useRef(true);
   const pickingRef = useRef(false);
+  const inFlightTranslateRef = useRef(false);
   const translateAbortRef = useRef<AbortController | null>(null);
   const downloadAbortRef = useRef<AbortController | null>(null);
   const translateSeqRef = useRef(0);
@@ -113,6 +128,7 @@ export default function DocumentScreen() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      inFlightTranslateRef.current = false;
       translateAbortRef.current?.abort();
       downloadAbortRef.current?.abort();
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
@@ -120,9 +136,37 @@ export default function DocumentScreen() {
     };
   }, []);
 
+  useFocusEffect(
+    useCallback(() => {
+      return () => {
+        if (translateAbortRef.current) {
+          translateSeqRef.current += 1;
+          translateAbortRef.current.abort();
+          translateAbortRef.current = null;
+          inFlightTranslateRef.current = false;
+          if (mountedRef.current) {
+            setPhase("cancelled");
+            setUploadPercent(null);
+            setTranslateError("Đã hủy dịch tài liệu do chuyển màn hình.");
+          }
+        }
+        if (downloadAbortRef.current) {
+          downloadSeqRef.current += 1;
+          downloadAbortRef.current.abort();
+          downloadAbortRef.current = null;
+          if (mountedRef.current) {
+            setDownloadPhase("idle");
+            setDownloadPercent(null);
+          }
+        }
+      };
+    }, []),
+  );
+
   function resetTranslationAndDownloadState() {
     translateSeqRef.current += 1;
     downloadSeqRef.current += 1;
+    inFlightTranslateRef.current = false;
     translateAbortRef.current?.abort();
     translateAbortRef.current = null;
     downloadAbortRef.current?.abort();
@@ -131,6 +175,9 @@ export default function DocumentScreen() {
 
     setPhase("idle");
     setUploadPercent(null);
+    setStageMessage(null);
+    setStreamProgress(null);
+    setPartialBlocks([]);
     setTranslateError(null);
     setResult(null);
     setShowFullText(false);
@@ -208,10 +255,15 @@ export default function DocumentScreen() {
       return;
     }
 
-    if (phase === "uploading" || phase === "processing") {
+    if (
+      inFlightTranslateRef.current ||
+      phase === "uploading" ||
+      phase === "processing"
+    ) {
       return;
     }
 
+    inFlightTranslateRef.current = true;
     const seq = ++translateSeqRef.current;
     downloadSeqRef.current += 1;
     translateAbortRef.current?.abort();
@@ -223,21 +275,25 @@ export default function DocumentScreen() {
 
     setPhase("uploading");
     setUploadPercent(0);
+    setStageMessage(null);
+    setStreamProgress(null);
+    setPartialBlocks([]);
     setTranslateError(null);
+    setResult(null);
+    setShowFullText(false);
     setDownloadedDoc(null);
     setDownloadPhase("idle");
     setDownloadError(null);
     setCopiedNotice(false);
 
     try {
-      const response = await translateDocument(
+      const data = await streamDocumentTranslation(
         {
           file: doc.file,
           sourceLanguage: srcLang,
           targetLanguage: tgtLang,
         },
         {
-          signal: controller.signal,
           onUploadProgress: (progress) => {
             if (!mountedRef.current || seq !== translateSeqRef.current) return;
             if (progress.percent !== null && progress.percent >= 100) {
@@ -247,6 +303,51 @@ export default function DocumentScreen() {
               setUploadPercent(progress.percent);
             }
           },
+          onEvent: (event) => {
+            if (!mountedRef.current || seq !== translateSeqRef.current) return;
+            if (event.type === "stage") {
+              setPhase("processing");
+              setStageMessage(event.message);
+              return;
+            }
+            if (event.type === "meta") {
+              setPhase("processing");
+              setStreamProgress({
+                completedChunks: 0,
+                totalChunks: event.totalChunks,
+                completedBlocks: 0,
+                totalBlocks: event.totalBlocks,
+                pageCount: event.pageCount,
+                detectedLanguage: event.detectedLanguage,
+              });
+              setStageMessage(
+                event.totalChunks > 1
+                  ? `Đang dịch phân đoạn 1/${event.totalChunks} (${event.totalBlocks} đoạn)...`
+                  : `Đang dịch ${event.totalBlocks} đoạn văn bản...`,
+              );
+              return;
+            }
+            if (event.type === "chunk") {
+              setPhase("processing");
+              setPartialBlocks((prev) => [...prev, ...event.blocks]);
+              setStreamProgress((prev) => ({
+                completedChunks: event.completedChunks,
+                totalChunks: event.totalChunks,
+                completedBlocks: event.completedBlocks,
+                totalBlocks: event.totalBlocks,
+                pageCount: prev?.pageCount ?? null,
+                detectedLanguage: prev?.detectedLanguage ?? null,
+              }));
+              setStageMessage(
+                event.completedBlocks < event.totalBlocks
+                  ? `Đã dịch ${event.completedBlocks}/${event.totalBlocks} đoạn (phần ${event.completedChunks}/${event.totalChunks})...`
+                  : "Đang hoàn tất ghép tài liệu và lưu lịch sử...",
+              );
+            }
+          },
+        },
+        {
+          signal: controller.signal,
         },
       );
 
@@ -254,7 +355,8 @@ export default function DocumentScreen() {
         return;
       }
 
-      setResult(response.data);
+      setResult(data);
+      setPartialBlocks([]);
       setShowFullText(false);
       setPhase("completed");
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(
@@ -281,12 +383,14 @@ export default function DocumentScreen() {
     } finally {
       if (translateAbortRef.current === controller) {
         translateAbortRef.current = null;
+        inFlightTranslateRef.current = false;
       }
     }
   }
 
   function handleCancelTranslation() {
     translateSeqRef.current += 1;
+    inFlightTranslateRef.current = false;
     translateAbortRef.current?.abort();
     translateAbortRef.current = null;
     setPhase("cancelled");
@@ -440,6 +544,20 @@ export default function DocumentScreen() {
       ? `${fullTranslatedText.slice(0, PREVIEW_COLLAPSE_THRESHOLD).trimEnd()}...`
       : fullTranslatedText;
 
+  const partialTranslatedText = partialBlocks
+    .map((b) => b.translatedText?.trim() ?? "")
+    .filter(Boolean)
+    .join("\n\n");
+  const chunkProgressRatio =
+    streamProgress && streamProgress.totalBlocks > 0
+      ? Math.min(
+          100,
+          Math.round(
+            (streamProgress.completedBlocks / streamProgress.totalBlocks) * 100,
+          ),
+        )
+      : null;
+
   return (
     <ScrollView
       contentInsetAdjustmentBehavior="automatic"
@@ -454,9 +572,11 @@ export default function DocumentScreen() {
         sourceLanguage={sourceLanguage}
         targetLanguage={targetLanguage}
         detectedSourceCode={
-          result?.sourceLanguage && result.sourceLanguage !== "auto"
-            ? (result.sourceLanguage as TargetLanguageCode)
-            : null
+          result?.stats?.detectedLanguage
+            ? (result.stats.detectedLanguage as TargetLanguageCode)
+            : result?.sourceLanguage && result.sourceLanguage !== "auto"
+              ? (result.sourceLanguage as TargetLanguageCode)
+              : streamProgress?.detectedLanguage ?? null
         }
         disabled={isTranslating}
         onPressSource={() => setPickerMode("source")}
@@ -509,7 +629,7 @@ export default function DocumentScreen() {
               tone="secondary"
               style={{ textAlign: "center" }}
             >
-              Giữ cấu trúc văn bản · Tối đa 20 MB & 20.000 ký tự · PDF cần chứa chữ chọn được
+              Giữ cấu trúc văn bản · Tối đa 20 MB · Hỗ trợ DOCX, PDF văn bản & OCR PDF scan
             </ThemedText>
           </View>
 
@@ -649,7 +769,7 @@ export default function DocumentScreen() {
                       ? uploadPercent !== null
                         ? `Đang tải tệp lên (${uploadPercent}%)...`
                         : "Đang tải tệp lên..."
-                      : "Đang phân tích & dịch tài liệu bằng AI..."}
+                      : stageMessage ?? "Đang phân tích & dịch tài liệu bằng AI..."}
                   </ThemedText>
                 </View>
 
@@ -678,11 +798,30 @@ export default function DocumentScreen() {
                     }}
                   />
                 </View>
+              ) : phase === "processing" && chunkProgressRatio !== null ? (
+                <View
+                  style={{
+                    height: 4,
+                    borderRadius: radius.full,
+                    backgroundColor: colors.surfaceMuted,
+                    overflow: "hidden",
+                  }}
+                >
+                  <View
+                    style={{
+                      height: "100%",
+                      width: `${chunkProgressRatio}%`,
+                      backgroundColor: colors.primary,
+                    }}
+                  />
+                </View>
               ) : null}
 
               {phase === "processing" ? (
                 <ThemedText variant="caption" tone="muted">
-                  Tài liệu nhiều trang chạy trên AI local có thể cần tối đa vài phút. Không tự động thử lại nếu quá giờ.
+                  {partialBlocks.length > 0
+                    ? "Bản dịch đang hiển thị từng phần ngay bên dưới trong khi các đoạn còn lại tiếp tục được dịch."
+                    : "Phần dịch đầu tiên sẽ hiển thị ngay khi phân đoạn đầu hoàn tất."}
                 </ThemedText>
               ) : null}
             </View>
@@ -747,6 +886,40 @@ export default function DocumentScreen() {
         </Card>
       )}
 
+      {!result && partialTranslatedText ? (
+        <Card shadow="card" padding="md" style={{ borderColor: colors.primarySoft }}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: spacing.xs,
+            }}
+          >
+            <ThemedText variant="label" tone="accent" style={{ flex: 1 }}>
+              {isTranslating
+                ? `ĐANG HIỂN THỊ TỪNG PHẦN · ${getLanguageName(targetLanguage)}`
+                : `PHẦN ĐÃ DỊCH TRƯỚC KHI DỪNG · ${getLanguageName(targetLanguage)}`}
+            </ThemedText>
+            <ThemedText variant="caption" tone="muted">
+              {streamProgress
+                ? `${streamProgress.completedBlocks}/${streamProgress.totalBlocks} đoạn`
+                : `${partialBlocks.length} đoạn`}
+            </ThemedText>
+          </View>
+
+          {!isTranslating ? (
+            <ThemedText variant="caption" tone="secondary">
+              Tài liệu chưa hoàn tất toàn bộ phân đoạn. Bấm &quot;Thử lại&quot; để tiếp tục nhanh từ bộ nhớ đệm.
+            </ThemedText>
+          ) : null}
+
+          <ThemedText selectable variant="body">
+            {partialTranslatedText}
+          </ThemedText>
+        </Card>
+      ) : null}
+
       {result ? (
         <Card shadow="card" padding="md" style={{ borderColor: colors.primarySoft }}>
           <View
@@ -761,9 +934,11 @@ export default function DocumentScreen() {
               BẢN DỊCH TÀI LIỆU · {getLanguageName(result.targetLanguage)}
             </ThemedText>
             <ThemedText variant="caption" tone="muted">
-              {result.blocks.length > 0
-                ? `${result.blocks.length} đoạn`
-                : getLanguageName(result.sourceLanguage)}
+              {result.stats?.pageCount
+                ? `${result.stats.pageCount} trang · ${result.blocks.length} đoạn`
+                : result.blocks.length > 0
+                  ? `${result.blocks.length} đoạn`
+                  : getLanguageName(result.sourceLanguage)}
             </ThemedText>
           </View>
 

@@ -1,4 +1,5 @@
 import { File, Paths } from "expo-file-system";
+import * as Network from "expo-network";
 import * as Sharing from "expo-sharing";
 
 import {
@@ -13,16 +14,26 @@ import {
   mapNetworkThrowableToApiError,
 } from "@/services/api-errors";
 import type {
+  ApiErrorBody,
+  DocumentStreamEvent,
+  TranslateDocumentData,
   TranslateDocumentRequest,
   TranslateDocumentResponse,
 } from "@/types/api";
+import { NdjsonLineParser } from "@/utils/ndjson";
 
 export const DOCUMENT_DOWNLOAD_TIMEOUT_MS = 120_000;
+export const DOCUMENT_STREAM_IDLE_TIMEOUT_MS = 150_000;
 
 export interface TranslateDocumentOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   onUploadProgress?: (progress: UploadProgressInfo) => void;
+}
+
+export interface StreamDocumentCallbacks {
+  onUploadProgress?: (progress: UploadProgressInfo) => void;
+  onEvent?: (event: DocumentStreamEvent) => void;
 }
 
 export interface DownloadedDocumentResult {
@@ -81,6 +92,281 @@ export async function translateDocument(
   }
 
   return response;
+}
+
+async function checkIsNetworkConnected(): Promise<boolean | null> {
+  try {
+    const state = await Network.getNetworkStateAsync();
+    return typeof state.isConnected === "boolean" ? state.isConnected : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Streams document upload + progressive chunk translation via NDJSON over XMLHttpRequest.
+ * Supports real upload byte progress, page OCR status, live chunk emission, and true cancellation.
+ */
+export async function streamDocumentTranslation(
+  payload: TranslateDocumentRequest,
+  callbacks: StreamDocumentCallbacks = {},
+  options: { signal?: AbortSignal; idleTimeoutMs?: number } = {},
+): Promise<TranslateDocumentData> {
+  const { signal: callerSignal, idleTimeoutMs = DOCUMENT_STREAM_IDLE_TIMEOUT_MS } =
+    options;
+
+  if (callerSignal?.aborted) {
+    throw new ApiError({
+      code: "CANCELLED",
+      status: null,
+      userMessage: "Đã hủy dịch tài liệu.",
+      isCancelled: true,
+      retryable: true,
+    });
+  }
+
+  const url = await resolveEndpoint("/api/translations/document/stream");
+  const formData = new FormData();
+  formData.append("file", {
+    uri: payload.file.uri,
+    name: payload.file.name,
+    type: payload.file.type,
+  } as unknown as Blob);
+  formData.append("sourceLanguage", payload.sourceLanguage ?? "auto");
+  formData.append("targetLanguage", payload.targetLanguage);
+
+  return new Promise<TranslateDocumentData>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const parser = new NdjsonLineParser<DocumentStreamEvent>();
+    let lastIndex = 0;
+    let lastLoaded = 0;
+    let lastTotal = 0;
+    let settled = false;
+    let didTimeout = false;
+    let wasCancelled = false;
+    let finalData: TranslateDocumentData | null = null;
+    let watchdogId: ReturnType<typeof setTimeout> | null = null;
+
+    const clearWatchdog = () => {
+      if (watchdogId !== null) {
+        clearTimeout(watchdogId);
+        watchdogId = null;
+      }
+    };
+
+    const resetWatchdog = () => {
+      clearWatchdog();
+      watchdogId = setTimeout(() => {
+        didTimeout = true;
+        try {
+          xhr.abort();
+        } catch {
+          // Ignore abort errors
+        }
+      }, idleTimeoutMs);
+    };
+
+    const cleanup = () => {
+      clearWatchdog();
+      callerSignal?.removeEventListener("abort", handleCallerAbort);
+    };
+
+    const fail = (error: ApiError) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+
+    const succeed = (data: TranslateDocumentData) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(data);
+    };
+
+    function handleCallerAbort() {
+      wasCancelled = true;
+      try {
+        xhr.abort();
+      } catch {
+        // Ignore abort errors
+      }
+    }
+
+    callerSignal?.addEventListener("abort", handleCallerAbort);
+    resetWatchdog();
+
+    const processIncomingEvents = (events: DocumentStreamEvent[]) => {
+      for (const ev of events) {
+        resetWatchdog();
+        if (ev.type === "error") {
+          const status = typeof ev.status === "number" ? ev.status : 502;
+          throw mapHttpStatusToApiError(status, {
+            success: false,
+            message: ev.message,
+          });
+        }
+        callbacks.onEvent?.(ev);
+        if (ev.type === "done") {
+          finalData = ev.data;
+        }
+      }
+    };
+
+    xhr.open("POST", url);
+    xhr.setRequestHeader("Accept", "application/x-ndjson");
+
+    if (xhr.upload) {
+      xhr.upload.onprogress = (event) => {
+        resetWatchdog();
+        if (typeof event.loaded === "number" && event.loaded >= 0) {
+          lastLoaded = event.loaded;
+        }
+        if (event.lengthComputable && event.total > 0) {
+          lastTotal = event.total;
+          const percent = Math.min(
+            100,
+            Math.max(0, Math.round((event.loaded / event.total) * 100)),
+          );
+          callbacks.onUploadProgress?.({
+            loaded: event.loaded,
+            total: event.total,
+            percent,
+          });
+        } else if (lastLoaded > 0) {
+          callbacks.onUploadProgress?.({
+            loaded: lastLoaded,
+            total: 0,
+            percent: null,
+          });
+        }
+      };
+
+      xhr.upload.onload = () => {
+        resetWatchdog();
+        const total = lastTotal > 0 ? lastTotal : lastLoaded;
+        callbacks.onUploadProgress?.({
+          loaded: total,
+          total,
+          percent: 100,
+        });
+      };
+    }
+
+    xhr.onprogress = () => {
+      if (settled || xhr.status < 200 || xhr.status >= 300) return;
+      const responseText = xhr.responseText ?? "";
+      if (responseText.length <= lastIndex) return;
+      const delta = responseText.slice(lastIndex);
+      lastIndex = responseText.length;
+
+      try {
+        const events = parser.pushText(delta);
+        processIncomingEvents(events);
+      } catch (err) {
+        try {
+          xhr.abort();
+        } catch {
+          // Ignore
+        }
+        fail(
+          err instanceof ApiError
+            ? err
+            : new ApiError({
+                code: "INVALID_JSON",
+                status: xhr.status,
+                userMessage:
+                  err instanceof Error
+                    ? err.message
+                    : "Lỗi đọc dữ liệu phản hồi từng phần.",
+                retryable: true,
+              }),
+        );
+      }
+    };
+
+    xhr.onload = () => {
+      if (settled) return;
+      if (xhr.status < 200 || xhr.status >= 300) {
+        let body: ApiErrorBody | null = null;
+        try {
+          body = JSON.parse(xhr.responseText ?? "") as ApiErrorBody;
+        } catch {
+          body = null;
+        }
+        fail(mapHttpStatusToApiError(xhr.status, body));
+        return;
+      }
+
+      try {
+        const responseText = xhr.responseText ?? "";
+        if (responseText.length > lastIndex) {
+          const tail = responseText.slice(lastIndex);
+          lastIndex = responseText.length;
+          processIncomingEvents(parser.pushText(tail));
+        }
+        processIncomingEvents(parser.flush());
+
+        if (!finalData) {
+          fail(
+            new ApiError({
+              code: "BAD_GATEWAY",
+              status: xhr.status,
+              userMessage:
+                "Kết nối dịch tài liệu kết thúc trước khi nhận đủ toàn bộ phân đoạn.",
+              retryable: true,
+            }),
+          );
+          return;
+        }
+
+        succeed(finalData);
+      } catch (err) {
+        fail(
+          err instanceof ApiError
+            ? err
+            : new ApiError({
+                code: "INVALID_JSON",
+                status: xhr.status,
+                userMessage:
+                  err instanceof Error
+                    ? err.message
+                    : "Không thể hoàn tất đọc dữ liệu tài liệu dịch.",
+                retryable: true,
+              }),
+        );
+      }
+    };
+
+    xhr.onerror = () => {
+      void (async () => {
+        const networkConnected =
+          wasCancelled || didTimeout ? null : await checkIsNetworkConnected();
+        fail(
+          mapNetworkThrowableToApiError(new TypeError("Network request failed"), {
+            didTimeout,
+            wasCancelled,
+            networkConnected,
+            timeoutSeconds: Math.round(idleTimeoutMs / 1000),
+          }),
+        );
+      })();
+    };
+
+    xhr.onabort = () => {
+      fail(
+        mapNetworkThrowableToApiError(new Error("Aborted"), {
+          didTimeout,
+          wasCancelled: wasCancelled || !didTimeout,
+          networkConnected: null,
+          timeoutSeconds: Math.round(idleTimeoutMs / 1000),
+        }),
+      );
+    };
+
+    xhr.send(formData as unknown as XMLHttpRequestBodyInit);
+  });
 }
 
 export async function getDocumentDownloadUrl(

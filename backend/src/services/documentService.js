@@ -1,10 +1,47 @@
-import { extractPdfStructure } from "./pdfStructureService.js";
-import mammoth from "mammoth";
-import { load } from "cheerio";
 import { randomUUID } from "node:crypto";
-import { Document, Paragraph, TextRun, HeadingLevel, Packer } from "docx";
+import { load } from "cheerio";
+import { Document, HeadingLevel, Packer, Paragraph, TextRun } from "docx";
+import mammoth from "mammoth";
+import { createBoundedCache, sha256Key } from "../utils/memoryCache.js";
+import { extractPdfStructure } from "./pdfStructureService.js";
 
-export async function extractDocument(file) {
+const DOC_EXTRACT_CACHE_VERSION = "v2";
+const documentExtractionCache = createBoundedCache({
+  maxEntries: 20,
+  ttlMs: 10 * 60_000,
+});
+
+function cloneExtractedBlocks(cached) {
+  return {
+    warnings: [...cached.warnings],
+    meta: { ...cached.meta },
+    blocks: cached.blocks.map((block, order) => ({
+      ...block,
+      id: randomUUID(),
+      order,
+    })),
+  };
+}
+
+export async function extractDocument(file, perf, options = {}) {
+  const isDocx = file.originalname.toLowerCase().endsWith(".docx");
+  const extKey = isDocx ? ".docx" : ".pdf";
+  const cacheKey =
+    options.useCache !== false && Buffer.isBuffer(file.buffer)
+      ? sha256Key(DOC_EXTRACT_CACHE_VERSION, extKey, file.buffer)
+      : null;
+
+  if (cacheKey) {
+    const cached = documentExtractionCache.get(cacheKey);
+    if (cached) {
+      perf?.mark(
+        "Document extraction cache hit",
+        `docType=${cached.meta.docType} blocks=${cached.blocks.length}`,
+      );
+      return cloneExtractedBlocks(cached);
+    }
+  }
+
   const raw = [];
   const warnings = [];
   const add = (text, metadata = {}) => {
@@ -14,7 +51,17 @@ export async function extractDocument(file) {
       .trim();
     if (text) raw.push({ type: "paragraph", ...metadata, originalText: text });
   };
-  if (file.originalname.toLowerCase().endsWith(".docx")) {
+
+  let meta = {
+    docType: isDocx ? "docx" : "pdf_text",
+    pageCount: null,
+    textPageCount: 0,
+    ocrPageCount: 0,
+    blankPageCount: 0,
+  };
+
+  const extractStart = perf ? perf.now() : 0;
+  if (isDocx) {
     const result = await mammoth.convertToHtml(
       { buffer: file.buffer },
       {
@@ -31,7 +78,7 @@ export async function extractDocument(file) {
       warnings.push("Ảnh trong tài liệu chưa được đưa vào bản xuất.");
     if (result.messages.length)
       warnings.push("Một số định dạng DOCX có thể không được giữ nguyên.");
-    // Walk in document order; list descendants are handled separately.
+
     function walk(node) {
       const tag = node.name;
       if (/^h[1-6]$/.test(tag || "")) {
@@ -56,25 +103,51 @@ export async function extractDocument(file) {
         add($(node).text());
         return;
       }
+      if (tag === "td" || tag === "th") {
+        const hasBlockChildren = $(node).find("p, h1, h2, h3, h4, h5, h6, li, table").length > 0;
+        if (!hasBlockChildren) {
+          add($(node).text());
+          return;
+        }
+      }
       for (const child of node.children || []) walk(child);
     }
     walk($("body")[0]);
+    perf?.step("DOCX parser+normalization", extractStart, `blocks=${raw.length}`);
   } else {
-    const result = await extractPdfStructure(file.buffer);
+    const result = await extractPdfStructure(file.buffer, {
+      perf,
+      onProgress: options.onProgress,
+    });
     for (const block of result.blocks) add(block.originalText, block);
     warnings.push(...result.warnings);
+    meta = result.meta || meta;
+    perf?.step(
+      "PDF parser+normalization",
+      extractStart,
+      `docType=${meta.docType} pages=${meta.pageCount} ocrPages=${meta.ocrPageCount} blocks=${raw.length}`,
+    );
   }
+
   if (!raw.length)
     throw new Error(
       "Tài liệu không có văn bản đọc được. Nếu là PDF ảnh/scan, cần OCR trước khi dịch.",
     );
-  // Keep each original paragraph intact; never split it into translation chunks.
+
+  if (cacheKey) {
+    documentExtractionCache.set(cacheKey, {
+      blocks: raw.map((b) => ({ ...b })),
+      warnings: [...warnings],
+      meta: { ...meta },
+    });
+  }
+
   const blocks = raw.map((block, order) => ({
     ...block,
     id: randomUUID(),
     order,
   }));
-  return { blocks, warnings };
+  return { blocks, warnings, meta };
 }
 
 export async function exportDocument(blocks) {

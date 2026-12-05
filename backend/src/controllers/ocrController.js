@@ -1,10 +1,17 @@
+import fs from "node:fs";
+import path from "node:path";
 import multer from "multer";
-import { createWorker } from "tesseract.js";
-import TranslationHistory from "../models/TranslationHistory.js";
-import fs from "fs";
-import path from "path";
 import { v4 as uuidv4 } from "uuid";
-import { TESSDATA_DIR, UPLOADS_DIR } from "../config/paths.js";
+import { UPLOADS_DIR } from "../config/paths.js";
+import TranslationHistory from "../models/TranslationHistory.js";
+import {
+  normalizeAndValidateOcrText,
+  recognizeImageSmart,
+} from "../services/ocrService.js";
+import { createPerfTracker } from "../utils/perfLogger.js";
+
+const EMPTY_OCR_MESSAGE =
+  "Không tìm thấy văn bản trong ảnh. Vui lòng chọn ảnh khác có chứa nội dung.";
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -12,42 +19,46 @@ const upload = multer({
 });
 
 export const uploadImageMiddleware = upload.single("image");
+export { normalizeAndValidateOcrText };
 
 export async function handleOCR(req, res, next) {
+  const perf = req._perf || createPerfTracker("IMAGE");
   try {
+    const valStart = perf.now();
     if (!req.file) {
+      perf.step("Image validation failed", valStart, "missing=true");
       return res.status(400).json({
         success: false,
         message: "Vui lòng tải lên một tệp hình ảnh hợp lệ.",
       });
     }
+    perf.step("Image validation passed", valStart, `sizeBytes=${req.file.size}`);
 
-    // Khởi tạo Tesseract worker từ backend/tessdata (hỗ trợ tiếng Việt 'vie' và tiếng Anh 'eng')
-    const worker = await createWorker(["vie", "eng"], undefined, {
-      langPath: TESSDATA_DIR,
-      cachePath: TESSDATA_DIR,
-      gzip: false,
-    });
+    perf.mark("OCR started", "langs=vie+eng");
+    const normStart = perf.now();
+    const ocrResult = await recognizeImageSmart(req.file.buffer, { perf });
 
-    // Đọc văn bản trực tiếp từ Buffer của file ảnh mà multer đang giữ
-    const ret = await worker.recognize(req.file.buffer);
-    await worker.terminate();
-
-    const rawText = ret.data.text.trim();
-
-    // Làm sạch chuỗi: Chuyển ký tự © hoặc các dấu tròn đầu dòng bị nhận diện sai thành dấu '-'
-    const cleanedText = rawText
-      .replace(/^©\s*/gm, "• ")
-      .replace(/\n©\s*/g, "\n• ")
-      .replace(/^[o•]\s*/gm, "• ");
-
-    if (!cleanedText) {
+    if (!ocrResult.valid) {
+      perf.step(
+        "OCR normalization empty",
+        normStart,
+        `reason=${ocrResult.reason} confidence=${ocrResult.confidence ?? "n/a"}`,
+      );
+      perf.mark("Response sent", `status=400 totalDuration=${perf.elapsedMs()}ms`);
       return res.status(400).json({
         success: false,
-        message: "Không tìm thấy văn bản nào trong hình ảnh này.",
+        message: EMPTY_OCR_MESSAGE,
       });
     }
 
+    const cleanedText = ocrResult.text;
+    perf.step(
+      "OCR normalization completed",
+      normStart,
+      `textLength=${cleanedText.length} bands=${ocrResult.bandCount} cacheHit=${ocrResult.cacheHit}`,
+    );
+
+    const persistStart = perf.now();
     const extension = path.extname(req.file.originalname);
     const fileName = `${uuidv4()}${extension}`;
     const relativeFilePath = `uploads/${fileName}`;
@@ -62,15 +73,19 @@ export async function handleOCR(req, res, next) {
       filePath: relativeFilePath,
       fileName: req.file.originalname,
     });
+    perf.step("OCR persist+DB completed", persistStart);
+    perf.mark("Response sent", `status=200 totalDuration=${perf.elapsedMs()}ms`);
 
-    return res.status(200).json({
+    return res.json({
       success: true,
-      message: "Trích xuất văn bản thành công!",
+      message: "Nhận diện văn bản thành công.",
       data: {
         extractedText: cleanedText,
       },
     });
   } catch (error) {
+    perf.mark("OCR failed", `message=${error?.message || "unknown"}`);
+    console.error("Lỗi tại ocrController:", error);
     next(error);
   }
 }

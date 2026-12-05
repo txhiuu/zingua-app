@@ -284,3 +284,178 @@
 - **Website (`client/`):** `npm ci --prefix client` (cài đúng lockfile không đổi version), `npm run lint` (**PASS**, `0` lỗi), `npm run build` (**PASS**, `dist/index.html` + CSS + JS `341.56 kB`, `439 ms`), Browser verification (`http://127.0.0.1:5173/`): `document.title = "Zingua — Không còn khoảng cách ngôn ngữ"`, `0` console errors, `0` text branding cũ trong DOM ở các route `/`, `/image`, `/upload-file`, `/history`, responsive mobile `375x812` không tràn ngang, dịch trực tiếp qua `/api/translations` (`Hello` → `Chào`) và tải `/api/history` (`200`).
 - **Backend Regression (`http://192.168.16.100:5001`):** `/api/health` (`true`), `/api/history` (`46` mục), `POST /api/translations` (`"Chào mừng bạn đến với Zingua"`).
 - **Quét lại `lingo` trong `mobile/` và `client/`:** Chỉ còn `5` key AsyncStorage kỹ thuật (`lingoai:*`) và `1` comment code nội bộ trong `client/src/components/ui/button.jsx`; `0` nội dung hiển thị cho người dùng còn tên `LingoAI`.
+
+---
+
+## WP4 – Phase 7 & Phase 8 Performance Optimization — **PASS (Automated & Benchmarked); Real Devices: `PENDING DEVICE VERIFICATION`**
+
+### 1. Root Cause Analysis (Nguyên nhân gốc đo từ trace & source code)
+- **Image Translation chậm sau OCR (~18s–33s+):** `mobile/src/screens/image/index.tsx` mặc định `sourceLanguage="auto"`, khiến mọi request OCR qua `POST /api/translations` trước đây đều gọi thêm 1 lượt `qwen3:4b` `detectLanguage()` với `keep_alive: 0` (`6,651 ms – 10,840 ms` chỉ để nạp + nhận diện ngôn ngữ) trước khi chạy `translategemma:4b` (`num_ctx=8192`). Ngoài ra `ocrController.js` khởi tạo mới Tesseract WASM worker trên mỗi ảnh (`224–297 ms`).
+- **Ảnh không có chữ / nền nhiễu vẫn kích hoạt Ollama (tốn ~8.5s–16.7s hoặc stall khi swap RAM):** `ocrController.js` bỏ qua `ret.data.confidence`, khiến ảnh nhiễu không chữ trả về `200 OK` với vài ký tự rác (`4` ký tự, `confidence=35`), làm Mobile tự động đẩy sang `POST /api/translations` (`qwen3:4b` + `translategemma:4b`).
+- **Document Translation rất chậm & chiếm RAM lớn trên Windows 16 GB CPU-only:** Khâu parse tài liệu chỉ mất `~14–54 ms` (DOCX/PDF text-layer) hoặc `<402 ms` (từ chối PDF scan), nhưng `documentLlmService.js` trước đây ép cứng `num_ctx: 32768` và `num_predict: 16384` trên `qwen3:4b` — chiếm tới **`7,213 MB` RAM riêng `qwen3:4b`** (**`10,125 MB`** khi tải cùng `translategemma:4b` `2,912 MB`), kèm JSON schema & system prompt dài (`403 promptTokens`, `promptEval=7,752 ms` trên DOCX chỉ 3 đoạn), gửi gộp một payload lớn và ném lỗi raw `"TIMEOUT ERROR!."`.
+
+### 2. Changes Implemented (Thay đổi đã triển khai)
+- **Instrumentation chuẩn hóa (`backend/src/utils/perfLogger.js`):** Đo thời gian từng chặng chuẩn `[WP4][IMAGE|TRANSLATE|DOC]` (`Request -> Upload -> Parse/OCR -> Detect -> Ollama [load/promptEval/eval] -> DB/Assembly -> Response`) không log nội dung nhạy cảm.
+- **Image & OCR Pipeline (`backend/src/controllers/ocrController.js`, `backend/src/services/llmService.js`):**
+  - Tái sử dụng Tesseract WASM worker theo hàng đợi tuần tự (`getSharedOcrWorker` + `runSerializedOcr`), khử chi phí khởi tạo worker lặp lại.
+  - Thêm `normalizeAndValidateOcrText(rawText, confidence)`: chặn sớm chuỗi rỗng, chuỗi chỉ có dấu/ký tự đặc biệt (`alnumCount === 0`) và rác nền (`confidence < 45 && lettersCount < 6`) ngay tại `/api/ocr` với HTTP `400` tiếng Việt rõ ràng (không gọi Ollama).
+  - Thêm `fastDetectLanguage(text)` (tất định `0 ms` cho `vi`, `ja`, `ko`, `zh`, tiếng Anh ASCII rõ ràng, và `UNTRANSLATABLE` nếu không có chữ cái; fallback an toàn về `qwen3:4b` với `num_ctx=2048`, `keep_alive="2m"`, giới hạn sample `1,200` ký tự cho trường hợp Latinh mơ hồ như `fr`/`de`/`es`).
+  - Điều chỉnh `selectNumCtx` (`4096` cho văn bản `<= 2,500` ký tự, `8192` cho văn bản dài hơn) & `selectNumPredict` hợp lý trên `translategemma:4b`.
+- **Document Pipeline (`backend/src/services/documentLlmService.js`):**
+  - Dùng `fastDetectLanguage` bỏ qua `detectedLanguage` khỏi JSON output schema & prompt khi đã biết ngôn ngữ nguồn.
+  - Tinh gọn JSON schema và system prompt (`promptTokens` giảm từ `403` → `173` trên `DOC-01`).
+  - Chia chunk tuần tự theo ranh giới đoạn văn (`createDocumentChunks`: single-shot `<= 20` đoạn / `<= 2,600` ký tự; multi-chunk tối đa `18` đoạn / `<= 2,200` ký tự mỗi chunk, bảo toàn 100% thứ tự `blocks`).
+  - Đồng bộ `selectDocumentNumCtx` (`4096` cho các đoạn `<= 2,600` ký tự / `<= 20` đoạn, tránh reload KV cache giữa các tài liệu; `8192`/`16384` chỉ khi có đoạn đơn cực lớn), thay `"TIMEOUT ERROR!."` bằng thông báo HTTP `504` tiếng Việt rõ ràng.
+- **Mobile WP4 UX & Chặn gọi trùng (`mobile/src/screens/image/index.tsx`, `mobile/src/screens/document/index.tsx`):**
+  - Thêm khóa đồng bộ (`inFlightOcrRef`, `inFlightTranslateKeyRef`, `inFlightTranslateRef`) chống bấm đúp; xóa kết quả cũ khi bắt đầu lượt mới; tự hủy request **đang chạy** khi rời tab qua `useFocusEffect` (vẫn giữ nguyên kết quả đã hoàn tất); chặn sớm text OCR không chứa chữ/số ở client và hiển thị nút `Hủy` + trạng thái tiến trình rõ ràng.
+
+### 3. Benchmark Performance (Đo trực tiếp trên phần cứng máy Windows 16 GB RAM CPU-only, khởi đầu `ollama ps: none`)
+
+| Scenario | Metric chính | Baseline (Before) | Optimized (After) | Improvement | Ghi chú đo đạc thực tế |
+|---|---|---:|---:|---:|---|
+| `IMG-01` ảnh sạch (`71` chars, `auto->vi`) | Tổng E2E (cold model + init) | `24,202 ms` *(warm: `18,012 ms`)* | `11,970 ms` *(warm OCR+AI: `~3,820 ms`)* | **`-50.5%` cold** *(`~-78.8%` warm)* | Bỏ `qwen3` detect (`1 ms`); `translategemma:4b` `num_ctx=4096` (`load=8,105ms`, `eval=2,091ms`). |
+| `IMG-05a` ảnh trắng | OCR HTTP `400` | `655 ms` | `18 ms` | **`-97.3%`** | Pooled Tesseract WASM (`workerInitMs=0ms`). |
+| `IMG-05b` ảnh nhiễu không chữ | Tổng E2E | `16,691 ms` (`200` + AI) | `191 ms` (`400`, 0 AI) | **`-98.9%`** | Chặn bởi `normalizeAndValidateOcrText` (`confidence=35`), 0 lượt gọi Ollama. |
+| `IMG-02` ảnh nhiều dòng (`504` chars) | Tổng E2E (`OCR + AI`) | `32,939 ms` (`2,114 + 30,823`) | `17,835 ms` (`486 + 17,349`) | **`-45.9%`** *(OCR `-77.0%`)* | Pooled OCR + bỏ `qwen3` detect. |
+| `DOC-01` DOCX ngắn (`3` đoạn, `210` chars) | Tổng E2E (cold model) | `44,512 ms` | `18,946 ms` | **`-57.4%`** | `promptTokens`: `403 → 173`; `qwen3:4b` `num_ctx`: `32768 → 4096`. |
+| `DOC-02` DOCX vừa (`16` đoạn, `2,453` chars) | Tổng E2E | `106,885 ms` | `98,150 ms` | **`-8.2%`** | Không reload model (`load=15ms`), RAM giảm `57.9%`; giới hạn sàn là tốc độ sinh `777` output tokens trên CPU (`eval=87,698ms`). |
+| `DOC-03` PDF scan không text-layer | Từ chối `422` | `402 ms` | `103 ms` | **`-74.4%`** | Từ chối ngay ở tầng parser, 0 lượt gọi Ollama. |
+| `DOC-04` PDF 2 trang (`5` đoạn, `341` chars) | Tổng E2E | `18,286 ms` | `15,500 ms` | **`-15.2%`** | Dùng chung bucket `num_ctx=4096` (`load=15ms`), không reload KV cache. |
+| Peak RAM hai model (`qwen3:4b + translategemma:4b`) | Bộ nhớ `ollama ps` | `10,125 MB` (`7,213 + 2,912`) | `5,793 MB` (`3,039 + 2,754`) | **`-42.8%` (`-4,332 MB`)** | Tránh tràn/swap SSD trên máy 16 GB RAM. |
+
+### 4. Test Results (Tách biệt theo cấp độ kiểm thử)
+- **Unit & Static Tests (`PASS`):**
+  - Backend JS syntax (`node --check backend/src/**/*.js`): **PASS**.
+  - WP3 & WP4 module tests (`verify_wp3_modules.mjs`, `verify_wp4_modules.mjs`): **PASS**.
+  - WP4 Optimizer unit tests (`verify_wp4_perf_units.mjs`): **PASS** (`6` ca `normalizeAndValidateOcrText`, `10` ca `fastDetectLanguage`, `4` ca `createDocumentChunks` giữ đúng thứ tự).
+  - Mobile (`mobile/`): `npx tsc --noEmit` (**PASS**, `0` lỗi), `npx eslint .` (**PASS**, `0` lỗi), `npx expo install --check` (**PASS**, `Dependencies are up to date`).
+  - Website (`web/`): `npm run lint` (**PASS**), `npm run build` (**PASS**, `1.80 s`, bundle JS `341.56 kB`).
+  - Extension (`extension/`): `node --check` trên toàn bộ JS (**PASS**).
+- **Integration & Regression Tests Live (`PASS` trên `127.0.0.1:5001` + MongoDB + Ollama):**
+  - Image extended: `IMG-03` chữ nghiêng (`200`, `12,145 ms`), `IMG-04` ảnh mờ tương phản thấp (`200`, `3,987 ms`), `IMG-06` song ngữ + số (`200`, `2,487 ms`).
+  - Document extended: `DOC-05` tiếng Việt có dấu `auto->en` (`200`, `14,584 ms`, giữ nguyên `sourceLanguage: "auto"`), `DOC-06` DOCX rỗng (`422`, `13 ms`), `DOC-07` sai định dạng `.txt` (`400`, `3 ms`), `DOC-08` multi-chunk `26` đoạn (`200`, split `chunks=2` `[18, 8]` đều ở `num_ctx=4096` với `load=16ms`/`11ms`, bảo toàn `blocks.length === 26`, `136,616 ms`) + `GET /api/translations/document/:id/download` (`200`, `8,747` bytes DOCX hợp lệ).
+  - WP3 & Web Regression: `POST /api/translations` (`auto->vi`, `200`, `13,011 ms`), `POST /api/explanations/chat` NDJSON stream (`200`, `done: true`, `75` events), `GET /api/history` (`200`, MongoDB nguyên vẹn `text`/`image`/`document`), `web` Vite dev proxy (`http://localhost:5173/api/health` → `200`, `WEB_STATUS=200`).
+- **Real Device Verification (`PENDING DEVICE VERIFICATION`):**
+  - Android & iPhone (Expo Go SDK `58.1.1`) chưa chạy kiểm thử thao tác chạm trực tiếp trên thiết bị vật lý (chọn ảnh/camera, nhấn đúp nút dịch/OCR, hủy giữa chừng, mở/chia sẻ file kết quả).
+
+### 5. Remaining Issues / Constraints
+- **Giới hạn tốc độ CPU token generation:** Do giữ nguyên model local `qwen3:4b` trên CPU không GPU rời, các tài liệu dài sinh ~`750+` tokens vẫn mất ~`85–95s` cho khâu giải mã token tuần tự (đặc biệt khi multi-chunk > `20` đoạn). Không nên hạ timeout xuống thấp hoặc tách song song nhiều luồng Ollama trên CPU 16 GB vì sẽ gây tranh chấp bộ nhớ và làm chậm cả hệ thống.
+- **Lưu ý IP LAN cho Mobile:** Kiểm tra lại IP Wi-Fi thực tế trong `mobile/.env` hoặc `Cài đặt > Kết nối Backend` trước khi quét QR Expo Go trên Android/iPhone.
+
+### 6. Acceptance Status
+- **WP4 (Phase 7 & Phase 8):** **`PENDING DEVICE VERIFICATION`** (Toàn bộ tối ưu hiệu năng Backend/Mobile và bộ kiểm thử tự động/benchmark trên máy Windows đã đạt chuẩn; chờ nghiệm thu trên Android và iPhone thật trước khi đóng WP4).
+
+---
+
+## WP4 – Performance Upgrade V2: Long Image & Document Translation — **PASS (Automated & Benchmarked); Real Devices: `PENDING DEVICE VERIFICATION`**
+
+### 1. Root Cause Analysis (Vì sao tài liệu dài & ảnh dài vẫn chậm ở V1)
+- **Tài liệu dài & PDF ~300 KB (`DOC-L04`, `DOC-L03`, `DOC-L08`):**
+  - Đo thực tế chứng minh khâu upload + parse file PDF ~300 KB chỉ tốn **`23 ms`** (`upload=2ms, parse=21ms`) — dung lượng nhị phân ~300 KB hoàn toàn **không** phải nguyên nhân gây chậm.
+  - Nguyên nhân thực sự nằm ở 4 điểm nghẽn kiến trúc V1:
+    1. **Model & GBNF JSON Schema Overhead:** V1 dùng `qwen3:4b` kèm JSON Schema (`format: outputSchema`) đạt `~7.81 tok/s`, làm biến đổi system prompt theo từng chunk (mất khả năng tái sử dụng KV prefix cache của Ollama, tốn `~3,675–11,155 ms` prefill mỗi chunk) và buộc nạp song song 2 model (`qwen3:4b` `3,039 MB` + `translategemma:4b` `2,754 MB` = `5,793 MB` RAM, phát sinh `7.6–8.6s` cold-swap khi chuyển giữa dịch ảnh/văn bản và dịch tài liệu).
+    2. **Monolithic Response (Không trả kết quả từng phần):** Người dùng phải chờ **100% số chunks** hoàn tất mới thấy dòng đầu tiên (`DOC-L04` chờ `193,750 ms` = `3 phút 14 giây`, `IMG-L03` chờ `98,983 ms`).
+    3. **Giới hạn cứng & thiếu khử trùng lặp:** V1 chặn cứng `20,000` ký tự / `200` đoạn + timeout tổng `240s`, không khử trùng lặp các dòng header/footer lặp lại qua nhiều trang PDF, và từ chối `422` mọi trang PDF scan hoặc PDF hỗn hợp.
+    4. **Ảnh dọc rất dài (`IMG-L03` `1080×4320`):** `mobile/src/utils/image-prepare.ts` trước đây giới hạn `maxHeight: 2200` khiến ảnh tỷ lệ dọc lớn nếu qua bước nén sẽ bị thu ngang quá nhỏ; phía Backend chạy OCR nguyên tấm không cắt dải chồng lấp và dịch nguyên khối một lần duy nhất (`96.0s`).
+
+### 2. Architecture Changes (Thay đổi kiến trúc V2)
+- **Smart Document Classification & Selective Page OCR (`pdfStructureService.js`, `ocrService.js`, `documentService.js`):**
+  - Phân loại tự động `pdf_text`, `pdf_scanned`, `pdf_mixed`, `docx`.
+  - Trích xuất trực tiếp `0 ms` rasterization cho mọi trang có text layer; **chỉ** trích xuất ảnh nhúng `XObject` (`RGB_24BPP` / `GRAYSCALE_1BPP` / `RGBA_32BPP` chuyển an toàn sang `RGBA` qua `@napi-rs/canvas`) hoặc rasterize vector và chạy Tesseract WASM pooled trên đúng những trang thiếu text layer (`~266–392 ms`/trang).
+  - Bảo toàn văn bản ô bảng DOCX (`td/th` không bọc `<p>`), giữ nguyên cấu trúc `heading`, `listItem`, `paragraph` và `page` phục vụ xuất `.docx`/`.pdf`.
+- **Smart Chunking V2 & Deduplication (`documentLlmService.js`):**
+  - Ước lượng token theo hệ chữ (`estimateTokenCount` cho CJK, tiếng Việt có dấu, ASCII), tách câu an toàn cho đoạn văn quá dài (`splitOversizedParagraph`) và ghép trả lại nguyên vẹn đúng `block.order` ban đầu (tương thích 100% với `docxLayoutService.js`).
+  - Khử trùng lặp nội dung giống hệt nhau giữa các trang (`uniqueMap` — ví dụ PDF 22 trang giảm từ `110` đoạn xuống `68` đoạn duy nhất, tiết kiệm `42` đoạn header/footer lặp lại).
+  - **Adaptive Fast-Start Chunk 0** (`~145` input tokens) để trả kết quả đầu tiên sớm (`TTFR ~10–19s`) + **Throughput Chunks 1..N** (`~360` tokens, tối đa `16` đoạn ngắn) ưu tiên ngắt theo ranh giới trang.
+- **Model Selection & Pipelined Concurrency (`documentLlmService.js`, `llmService.js`):**
+  - Chuyển model dịch chính của tài liệu sang model dịch chuyên dụng **`translategemma:4b`** với giao thức đánh dấu phân đoạn tất định `[[#0]]..[[#K]]` và prefix tĩnh đồng nhất (giúp Ollama tái sử dụng KV prefix cache, nâng tốc độ giải mã lên **`8.8–10.9 tok/s`**, chất lượng câu tiếng Việt tự nhiên hơn và giữ **chỉ 1 model `2,754 MB` trong RAM**).
+  - Cơ chế **Self-Healing Split & Fallback**: nếu phân đoạn bị cắt (`done_reason === "length"`) hoặc lệch marker, tự động chia đôi xử lý lại bằng `translategemma:4b` và có `qwen3:4b` JSON schema làm chốt chặn dự phòng cuối cùng — đảm bảo 0% mất đoạn hoặc lệch thứ tự.
+  - **Bounded Concurrency = 2** có độ trễ khởi động lệch pha `60 ms` cho worker phụ (đảm bảo Chunk 0 luôn vào slot xử lý trước, giữ nguyên `TTFR` ngắn nhất trong khi giảm tổng thời gian hoàn thành thêm `14.8%`).
+- **Bounded LRU + TTL Caches (`memoryCache.js`):**
+  - Bộ nhớ đệm giới hạn dung lượng & TTL ngắn (10–15 phút) theo khóa `SHA-256` đầy đủ (`version + model + sourceLang + targetLang + content`) cho OCR ảnh, cấu trúc tài liệu và từng phân đoạn dịch (`0` lượt gọi Ollama khi dịch lại hoặc tiếp tục sau khi hủy).
+- **Progressive NDJSON Streaming & Mobile UX (`documentController.js`, `translationController.js`, `mobile/src/`):**
+  - Bổ sung hai endpoint tương thích ngược `POST /api/translations/document/stream` và `POST /api/translations/stream` (`application/x-ndjson`), giữ nguyên 100% hợp đồng JSON của `POST /api/translations/document` và `POST /api/translations` cho Website & Extension.
+  - Hỗ trợ hủy thực sự (`res.on("close")` → `AbortController.abort()` ngắt ngay request Ollama đang chạy trên CPU, không lưu bản dịch dở dang vào MongoDB).
+  - Cập nhật Mobile `DocumentScreen` và `ImageScreen` hiển thị tiến trình thực theo trang OCR / số đoạn đã hoàn tất và render ngay phần văn bản đã dịch theo đúng thứ tự trong khi các phần sau tiếp tục xử lý; sửa `prepareImageForOcr` giữ chiều ngang sắc nét (`maxWidth: 1650, maxHeight: 7200`) kết hợp cắt dải chồng lấp `130 px` + khử dòng trùng (`mergeOverlappingBandTexts`) cho ảnh dọc dài.
+
+### 3. Files Changed
+- **Backend (`backend/`):**
+  - Mới: `backend/src/utils/memoryCache.js`, `backend/src/services/ocrService.js` (cùng `backend/src/utils/perfLogger.js` từ vòng V1).
+  - Cập nhật: `backend/src/controllers/ocrController.js`, `backend/src/controllers/documentController.js`, `backend/src/controllers/translationController.js`, `backend/src/routes/documentRoutes.js`, `backend/src/routes/translationRoutes.js`, `backend/src/services/pdfStructureService.js`, `backend/src/services/documentService.js`, `backend/src/services/documentLlmService.js`, `backend/src/services/llmService.js` (và instrumentation ở `backend/src/routes/ocrRoutes.js`).
+- **Mobile (`mobile/`):**
+  - Cập nhật: `mobile/src/types/api.ts`, `mobile/src/utils/image-prepare.ts`, `mobile/src/services/document-api.ts`, `mobile/src/services/translation-api.ts`, `mobile/src/screens/document/index.tsx`, `mobile/src/screens/image/index.tsx`.
+- **Documentation (`docs/`):**
+  - Cập nhật: `docs/IMPLEMENTATION_STATUS.md`.
+- **Không thay đổi:** `web/`, `extension/`, MongoDB schema (`TranslationHistory.js`), `.env`.
+
+### 4. Benchmark Before vs After (Đo trực tiếp trên cùng máy Windows 11 CPU-only, 16 GB RAM)
+
+#### 4.1. Thực nghiệm chọn Model & Concurrency (trên cùng tập 16 đoạn `2,453` ký tự)
+
+| Cấu hình thử nghiệm | Trạng thái | Prefill (`promptEval`) | Decode (`tok/s`) | Time to First Result (`TTFR`) | Total Time | Peak RAM (`ollama ps`) |
+|---|---|---:|---:|---:|---:|---:|
+| `qwen3:4b` JSON schema (16 đoạn) | Cold | `11,415 ms` | `7.81 tok/s` | `118,248 ms` | `118,248 ms` | `3,039 MB` *(+ `2,754 MB` khi kèm model dịch = `5,793 MB`)* |
+| `translategemma:4b` `[[#N]]` (16 đoạn) | Cold | `10,051 ms` | `7.91 tok/s` | `113,894 ms` | `113,894 ms` | **`2,754 MB`** (1 model thống nhất) |
+| `translategemma:4b` `4` chunks × `4` đoạn (`concurrency = 1`) | Warm | `302–2,496 ms`/chunk | `8.22–8.60 tok/s` | `23,945 ms` | `98,707 ms` | **`2,754 MB`** |
+| `translategemma:4b` `4` chunks × `4` đoạn (`concurrency = 2`) | Warm | **`231–315 ms`/chunk** | **`8.29–10.24 tok/s`** | **`24,016 ms`** | **`84,073 ms` (`-14.8%`)** | **`2,754 MB`** |
+
+#### 4.2. Cold Start Before (V1) vs After (V2)
+
+| Scenario | Size | V1 Before (Cold) | V2 After (Cold) | Cải thiện | Peak RAM V1 → V2 |
+|---|---:|---:|---:|---:|---:|
+| `DOC-L01` PDF 2 trang (`6` đoạn, `464` chars) | `1,700 B` | `35,213 ms` | **`29,406 ms`** (`load=7,702ms`, `8.91 tok/s`) | **`-16.5%`** | `5,793 MB` → **`2,754 MB` (`-52.5%`)** |
+| `IMG-L01` Ảnh ngắn (`71` chars) | `20,935 B` | `11,970 ms` *(V0: `24,202 ms`)* | **`8,698 ms`** (`ocr=451ms`, `trans=8,247ms`) | **`-27.3%`** *(`-64.1%` vs V0)* | `2,754 MB` → **`2,754 MB`** |
+
+#### 4.3. Document Translation Suite (`DOC-L01` .. `DOC-L12` — Warm Start)
+
+| ID | Kịch bản | Size / Trang | Chars (`in → out`) | Chunks / Calls | V1 Before (`TTFR` / `Total`) | V2 After **`TTFR`** | V2 After **`Total`** | Tok/s | Ghi chú cải thiện |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `DOC-L01` | PDF text 2 trang | `1.7 KB` / `2p` | `464 → 526` | `1 / 1` | `18,660 / 18,660 ms` | **`21,953 ms`** | **`21,962 ms`** *(cache repeat: `18 ms`)* | `8.80` | Giữ 1 model duy nhất (`2,754 MB` vs `5,793 MB`). |
+| `DOC-L02` | PDF text 7 trang | `7.2 KB` / `7p` | `3,472 → 3,377` | `4 / 4` | `NOT MEASURED` | **`14,918 ms`** | **`120,265 ms`** | `10.87` | Hiển thị trang đầu sau `14.9s` thay vì chờ `2 phút`. |
+| `DOC-L03` | PDF text 22 trang (`110` đoạn) | `20.8 KB` / `22p` | `9,939 → 11,526` | `8 / 8` | `NOT MEASURED` *(vượt ngưỡng timeout 240s cũ)* | **`15,781 ms`** | **`304,799 ms`** | `10.73` | Khử `42` đoạn header/footer lặp (`110 → 68` unique); hiển thị phần đầu sau **`15.8s`**, hoàn tất `110/110` đoạn. |
+| `DOC-L04` | PDF ~300 KB (`8` trang) | `275.2 KB` / `8p` | `4,184 → 4,460` | `5 / 5` | `193,750 / 193,750 ms` | **`17,690 ms` (`-90.9%`)** | **`150,033 ms` (`-22.6%`)** | `9.67` | Giảm **`43.7s`** tổng thời gian & thấy bản dịch sớm hơn **`2 phút 56 giây`**. |
+| `DOC-L05` | PDF scan 2 trang (không text layer) | `108.5 KB` / `2p` | `402 → 450` | `1 / 1` | `FAIL 422` (`0` đoạn) | **`20,072 ms`** | **`20,083 ms`** | `9.94` | Tự động OCR `2/2` trang (`~314–392ms`/trang) + dịch đầy đủ `6` đoạn. |
+| `DOC-L06` | PDF hỗn hợp text + scan (`3` trang) | `56.6 KB` / `3p` | `435 → 447` | `1 / 1` | `FAIL 422` (`0` đoạn) | **`19,288 ms`** | **`19,294 ms`** | `10.12` | Chỉ OCR đúng trang `2` (`ocrPages=1`), trích xuất trực tiếp trang `1 & 3`; xuất PDF tải về `22,807 B` (`200`). |
+| `DOC-L07` | DOCX `16` đoạn (tương đương `DOC-02`) | `9.8 KB` / `16 blks` | `2,453 → 2,602` | `3 / 3` | `98,150 / 98,150 ms` *(V0: `106,885 ms`)* | **`16,642 ms` (`-83.0%`)** | **`93,099 ms` (`-5.1%`)** | `9.79` | TTFR giảm từ `98.2s` xuống **`16.6s`**; cache hit lần 2 đạt `0` calls. |
+| `DOC-L08` | DOCX `26` đoạn (tương đương `DOC-08`) | `8.7 KB` / `26 blks` | `3,007 → 3,097` | `4 / 4` | `136,616 / 136,616 ms` | **`19,272 ms` (`-85.9%`)** | **`123,838 ms` (`-9.4%`)** | `10.29` | Nhanh hơn `12.8s` tổng thể, hiển thị phần đầu sau **`19.3s`**. |
+| `DOC-L09` | DOCX có Heading, List, Table | `8.9 KB` / `9 blks` | `276 → 360` | `1 / 1` | `NOT MEASURED` | **`17,575 ms`** | **`17,580 ms`** | `10.17` | Bảo toàn đủ `9` khối + xuất file `.docx` giữ layout `9,035 B` (`200`). |
+| `DOC-L10` | DOCX tiếng Việt có dấu (`auto->en`) | `8.8 KB` / `4 blks` | `359 → 400` | `1 / 1` | `NOT MEASURED` *(2 đoạn V1: `14,584 ms`)* | **`14,355 ms`** | **`14,360 ms`** | `10.34` | Nhận diện `vi` `0 ms`, giữ chuẩn nghĩa tiếng Việt có dấu. |
+| `DOC-L11` | PDF 12 trang ít chữ (`24` đoạn ngắn) | `4.8 KB` / `12p` | `678 → 779` | `3 / 3` | `51,141 / 51,141 ms` | **`10,298 ms` (`-79.9%`)** | **`48,306 ms` (`-5.5%`)** | `10.93` | Hiển thị ngay từ giây thứ **`10.3`**. |
+| `DOC-L12` | File PDF hỏng / DOCX rỗng | `20 B` / `8.5 KB` | `0 → 0` | `0 / 0` | `13 ms` (`422`) | **`N/A`** | **`4 ms` / `12 ms` (`422`)** | `N/A` | Từ chối tức thì, `0` lượt gọi Ollama. |
+
+#### 4.4. Image Translation Suite (`IMG-L01` .. `IMG-L08` — Warm Start)
+
+| ID | Kịch bản | Size / Kích thước | OCR Ms | Chars (`in → out`) | Chunks | V1 Before (`TTFR` / `Total`) | V2 After **`E2E TTFR`** | V2 After **`Total`** | Ghi chú |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `IMG-L01` | Ảnh văn bản ngắn | `20.9 KB` (`900×260`) | `113 ms` | `71 → 80` | `1` | `~3,820 / ~3,820 ms` | **`3,784 ms`** | **`3,784 ms`** | Single-pass OCR + `translategemma:4b`. |
+| `IMG-L02` | Ảnh nhiều đoạn | `85.4 KB` (`1000×820`) | `535 ms` | `442 → 441` | `1` | `NOT MEASURED` | **`13,939 ms`** | **`13,939 ms`** | Giữ đúng `4` đoạn văn. |
+| `IMG-L03` | Ảnh dọc rất dài (`1:4`) | `466.4 KB` (`1080×4320`) | `2,714 ms` | `2,227 → 2,366` | `4` | `98,983 / 98,983 ms` | **`14,898 ms` (`-84.9%`)** | **`74,758 ms` (`-24.5%`)** | Cắt 3 dải chồng lấp + khử trùng dòng + stream từng phần (nhanh hơn **`24.2s`** tổng và sớm hơn **`84.1s`** cho kết quả đầu). |
+| `IMG-L04` | Screenshot bài viết dài | `214.3 KB` (`1080×3200`) | `1,271 ms` | `913 → 926` | `2` | `30,330 / 30,330 ms` | **`12,729 ms` (`-58.0%`)** | **`29,951 ms` (`-1.2%`)** | Cắt dải OCR + trả phần đầu sau `12.7s`. |
+| `IMG-L05` | Ảnh chụp trang tài liệu dày chữ | `325.6 KB` (`1400×1980`) | `2,153 ms` | `2,098 → 1,917` | `4` | `NOT MEASURED` | **`10,334 ms`** | **`62,458 ms`** | Progressive stream `4` phân đoạn, thấy phần đầu sau **`10.3s`**. |
+| `IMG-L06` | Ảnh nhiều vùng văn bản | `81.9 KB` (`1200×1300`) | `572 ms` | `334 → 397` | `1` | `NOT MEASURED` | **`13,837 ms`** | **`13,837 ms`** | Giữ đúng thứ tự 3 vùng trên → dưới. |
+| `IMG-L07` | Ảnh nghiêng & tương phản thấp | `38.2 KB` (`1000×380`) | `185 ms` | `106 → 82` | `1` | `NOT MEASURED` *(tương đương `IMG-04`: `3,987 ms`)* | **`4,111 ms`** | **`4,111 ms`** | `confidence=91`, không cần gọi `qwen3`. |
+| `IMG-L08` | Ảnh họa tiết chéo không có chữ | `156.6 KB` (`900×650`) | `94–1,003 ms` | `0 → 0` | `0` | `191 ms` (`400`) | **`N/A`** | **`1,003 ms` (`400`, init worker; `~94 ms` pooled)** | Chặn nhiễu hình học `confidence=46`, `0` lượt gọi Ollama. |
+
+### 5. Quality Validation (Kiểm chứng độ đầy đủ & thứ tự)
+- Kiểm tra tự động trên toàn bộ `DOC-L01..L11` xác nhận `streamedBlocks.length === finalBlocks.length`, `block.order` tăng nghiêm ngặt `0..N-1`, không có đoạn rỗng, không lặp câu ở ranh giới dải ảnh chồng lấp (`mergeOverlappingBandTexts`) và không rơi chữ ở các câu tách đoạn dài (`splitOversizedParagraph`).
+- Xuất file `.docx` giữ định dạng gốc (`DOC-L09` có Heading + List + Table → `9,035` bytes `200 OK`) và xuất `.pdf` tiếng Việt có dấu từ PDF hỗn hợp text+scan (`DOC-L06` → `22,807` bytes `200 OK`) đều thành công.
+- Khi client ngắt kết nối giữa chừng (`STREAM_CANCEL_AFTER_CHUNK1_OK`), kết nối và `AbortSignal` tới Ollama dừng sạch, không ghi bản ghi thiếu vào MongoDB; khi gửi lại tài liệu đã dịch (`DOC-L01_CACHE_HIT_VERIFY`), hệ thống hoàn tất trong **`18 ms`** với `ollamaCalls = 0`.
+
+### 6. Resource Usage (RAM, CPU, Model Loading & Concurrency)
+- **RAM Peak của Ollama:** Giảm từ `10,125 MB` (V0) → `5,793 MB` (V1) → **`2,754 MB` (V2)** xuyên suốt toàn bộ tác vụ dịch văn bản, dịch ảnh và dịch tài liệu thông thường nhờ hợp nhất sang `translategemma:4b` (`num_ctx=4096`), để trống hơn `13 GB` RAM cho Windows 11 và các ứng dụng khác.
+- **Model Reloads:** `0` lần reload giữa các lượt dịch văn bản / ảnh / tài liệu (`loadMs = 8–16 ms` mỗi chunk).
+- **Concurrency:** Cố định `BOUNDED_CONCURRENCY = 2` (1 đang giải mã trên CPU + 1 xếp sẵn trong hàng đợi Ollama để tận dụng KV prefix cache `~230–315 ms` và giữ xung nhịp `9.7–10.9 tok/s` mà không gây tranh chấp băng thông RAM).
+
+### 7. Test Results
+- **Unit & Static Checks:** **PASS** (`backend` + `extension` `node --check`, `verify_wp3_modules.mjs`, `verify_wp4_modules.mjs`, `verify_wp4_perf_units.mjs`, `verify_wp4_v2_units.mjs`, `mobile` `npx tsc --noEmit` + `npx eslint .` + `npx expo install --check`, `web` `npm run lint` + `npm run build`).
+- **Live Integration, Streaming & WP3/Website Regression:** **PASS** (`DOC-L01..L12`, `IMG-L01..L08`, legacy `POST /api/translations/document`, `.docx`/`.pdf` download, stream abort, `POST /api/explanations/chat` NDJSON `85` events, `GET /api/history` `186` bản ghi).
+- **Physical Device Testing (Android & iPhone qua Expo Go):** **`NOT TESTED` / `PENDING DEVICE VERIFICATION`**.
+
+### 8. Remaining Limitations
+- **Giới hạn vật lý của CPU-only inference (`~9.7–10.9 tokens/giây`):** Với tài liệu rất dài (ví dụ PDF `22` trang sinh `2,819` tokens tiếng Việt), dù người dùng đã thấy trang đầu chỉ sau **`15.8 giây`**, tổng thời gian để CPU giải mã tuần tự hết toàn bộ tài liệu vẫn cần ~`5 phút` (`304.8s`). Muốn giảm tổng thời gian xuống mức vài giây cho tài liệu chục trang sẽ cần GPU tăng tốc phần cứng.
+- **Bố cục PDF phức tạp:** Tương tự phạm vi hiện tại của hệ thống, PDF nhiều cột báo chí phức tạp, công thức toán học hoặc bảng biểu kẻ ô khi xuất lại sang PDF vẫn hiển thị theo luồng đoạn văn từ trên xuống (đã có cảnh báo rõ trong `warnings`).
+
+### 9. Acceptance Status
+- **WP4 Status:** **`PENDING DEVICE VERIFICATION`** (Giữ nguyên trạng thái chờ kiểm thử thực tế trên thiết bị Android và iPhone qua Expo Go trước khi nghiệm thu chính thức).
+
+
