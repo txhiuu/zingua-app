@@ -1,0 +1,49 @@
+{
+  "name": "ai-translator",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "dev": "concurrently --kill-others \"npm run dev:server\" \"npm run dev:web\"",
+    "dev:server": "node --watch --env-file=.env src/server.js",
+    "dev:web": "npm run dev --prefix ../web",
+    "dev:client": "npm run dev --prefix ../web",
+    "start": "node --env-file=.env src/server.js",
+    "build": "npm run build --prefix ../web"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@xmldom/xmldom": "^0.8.15",
+    "axios": "^1.20.0",
+    "cheerio": "^1.0.0",
+    "connect-mongo": "^6.0.0",
+    "cors": "^2.8.6",
+    "docx": "^9.7.2",
+    "dotenv": "^18.0.0",
+    "express": "^5.2.1",
+    "express-session": "^1.19.0",
+    "jszip": "^3.10.1",
+    "mammoth": "^1.13.0",
+    "mongoose": "^9.10.1",
+    "multer": "^2.4.0",
+    "node-cron": "^4.6.0",
+    "openai": "^7.18.0",
+    "pdf-parse": "^2.4.5",
+    "pdfjs-dist": "^5.7.284",
+    "puppeteer": "^24.43.1",
+    "react-router-dom": "^7.18.4",
+    "tesseract.js": "^7.0.0",
+    "uuid": "^14.0.2"
+  },
+  "devDependencies": {
+    "concurrently": "^10.0.5",
+    "mongodb-memory-server": "11.3.0",
+    "nodemon": "^3.1.14",
+    "supertest": "7.3.1",
+    "vitest": "5.0.3"
+  }
+}
